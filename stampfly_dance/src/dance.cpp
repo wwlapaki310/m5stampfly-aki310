@@ -5,6 +5,7 @@
 #include "rc.hpp"
 #include "buzzer.h"
 #include "led.hpp"
+#include "flight_control.hpp"
 
 // flight_control.cpp の変数
 extern volatile float Roll_angle_command, Pitch_angle_command;
@@ -31,6 +32,12 @@ static const DanceProfile PROFILES[2] = {
 
 static const float ALT_RAMP_SPEED = 0.15f;  // 基準高度へ向かう速さ [m/s]
 static const float PILOT_OVERRIDE = 0.5f;   // これ以上スティックを倒したらダンス停止
+
+// 地上モード (飛ばない): モーターを短く低回転でパルス駆動して「ノる」
+static const float DESK_DUTY        = 0.25f;  // 浮かない強さ (机上版で確認済み)
+static const float DESK_TWIST_DUTY  = 0.30f;
+static const uint32_t DESK_PULSE_MS = 160;
+static const uint32_t COUNTDOWN_MS  = 3000;   // モーターが回る前の予告 (ピッ ピッ ピッ)
 
 // ---------------- 曲 ----------------
 enum : uint16_t { N_REST = 0, N_C5 = 523, N_D5 = 587, N_E5 = 659, N_F5 = 698, N_G5 = 784 };
@@ -70,6 +77,9 @@ static Move cur_move        = M_NONE;
 static uint32_t move_dur_ms = 0;
 static uint8_t preview      = 0;  // 地上で曲だけ鳴らしている
 static uint32_t reject_until = 0;  // 「開始できない」音を止める時刻
+static uint8_t desk          = 0;  // 地上モード: 0=停止 1=カウントダウン 2=演奏中
+static uint32_t desk_t0      = 0;
+static uint8_t desk_pulse_on = 0;  // 今モーターを回している (LEDを白に)
 
 static const int BUZZER_CH = 5;  // buzzer.cpp と同じチャンネル
 
@@ -131,7 +141,7 @@ static int32_t music_step(uint32_t now) {
 }
 
 void dance_preview_start(void) {
-    if (active) return;
+    if (active || desk) return;
     preview     = 1;
     note_idx    = 0;
     choreo_step = 0;
@@ -154,30 +164,114 @@ uint32_t dance_led_color(void) {
     return (note_idx % 2) ? 0xff0000 : 0x00ff00;  // 音ごとに赤/緑
 }
 
+static void desk_motors(Move m, float d) {
+    float fl = 0, fr = 0, rl = 0, rr = 0;
+    switch (m) {
+        case M_UP:      fl = fr = rl = rr = d; break;
+        case M_LEFT:    fr = rr = d; break;  // 右側を回して左へ傾く
+        case M_RIGHT:   fl = rl = d; break;
+        case M_FWD:     rl = rr = d; break;  // お尻を上げて前のめり
+        case M_BACK:    fl = fr = d; break;
+        case M_TWIST_A: fl = rr = d; break;  // 対角ペアの反トルクでひねる
+        case M_TWIST_B: fr = rl = d; break;
+        default: break;
+    }
+    set_duty_fl(fl);
+    set_duty_fr(fr);
+    set_duty_rl(rl);
+    set_duty_rr(rr);
+    desk_pulse_on = (m != M_NONE && d > 0.0f);
+}
+
+static void desk_stop(void) {
+    desk          = 0;
+    desk_pulse_on = 0;
+    cur_move      = M_NONE;
+    desk_motors(M_NONE, 0.0f);
+    desk_pulse_on = 0;
+    tone_off();
+}
+
+void dance_desk_start(void) {
+    if (active || desk) return;
+    preview = 0;
+    desk    = 1;
+    desk_t0 = millis();
+}
+
+uint8_t dance_desk_active(void) {
+    return desk;
+}
+
+uint32_t dance_desk_color(void) {
+    if (desk == 1) return 0xffffff;
+    if (desk_pulse_on) return 0xffffff;
+    return (note_idx % 2) ? 0xff0000 : 0x00ff00;
+}
+
+// 駐機中に毎周期呼ぶ (motor_stop() の後)。
+// FLIPボタン: 地上モード (曲＋低回転のモーターパルス) を開始/停止
 void dance_parking_update(void) {
+    uint32_t now = millis();
     if (active) dance_stop();
     if (reject_until) {
         tone_off();
         reject_until = 0;
     }
+    uint8_t flip = flip_pressed();
+
     if (preview) {
         // 曲だけ再生中 (モーターは回さない)。FLIPで止める
-        if (flip_pressed() || music_step(millis()) < 0) {
+        if (flip || music_step(now) < 0) {
             preview = 0;
             tone_off();
         }
         return;
     }
-    if (flip_pressed()) {
-        dance_mode = (dance_mode == DANCE_NARROW) ? DANCE_WIDE : DANCE_NARROW;
-        // せまめ: ピッ1回 / ひろめ: ピッピッ2回
-        buzzer_sound(3000, 80);
-        if (dance_mode == DANCE_WIDE) {
-            delay(80);
-            buzzer_sound(3000, 80);
+
+    if (desk) {
+        // 止める条件: FLIP / スティックを倒す / コントローラー切断
+        if (flip || rc_isconnected() == 0 || fabsf(Stick[AILERON]) > PILOT_OVERRIDE ||
+            fabsf(Stick[ELEVATOR]) > PILOT_OVERRIDE || fabsf(Stick[RUDDER]) > PILOT_OVERRIDE) {
+            desk_stop();
+            return;
         }
+        if (desk == 1) {
+            // カウントダウン: 1秒ごとに短いピッ、最後は高い音
+            uint32_t el = now - desk_t0;
+            if (el >= COUNTDOWN_MS) {
+                desk        = 2;
+                note_idx    = 0;
+                choreo_step = 0;
+                start_note(0, now);
+            } else if (el % 1000 < 100) {
+                tone_on(2000);
+            } else {
+                tone_off();
+            }
+            return;
+        }
+        int32_t el = music_step(now);
+        if (el < 0) {  // 曲が終わった
+            desk_stop();
+            return;
+        }
+        uint32_t pulse = move_dur_ms * 6 / 10;
+        if (pulse > DESK_PULSE_MS) pulse = DESK_PULSE_MS;
+        float d = DESK_DUTY;
+        if (cur_move == M_TWIST_A || cur_move == M_TWIST_B) {
+            pulse = move_dur_ms / 2;
+            if (pulse > 300) pulse = 300;
+            d = DESK_TWIST_DUTY;
+        }
+        if ((uint32_t)el < pulse)
+            desk_motors(cur_move, d);
+        else
+            desk_motors(M_NONE, 0.0f);
+        return;
     }
-    esp_led(PROFILES[dance_mode].color, 1);
+
+    if (flip) dance_desk_start();
 }
 
 void dance_flight_update(uint8_t takeoff_done) {
@@ -186,6 +280,12 @@ void dance_flight_update(uint8_t takeoff_done) {
 
     if (preview) {  // 地上の試聴が残っていたら止める
         preview = 0;
+        tone_off();
+    }
+    if (desk) {  // 地上モードのまま離陸操作された: 地上モードを止める (モーターは飛行制御が出す)
+        desk          = 0;
+        desk_pulse_on = 0;
+        cur_move      = M_NONE;
         tone_off();
     }
     if (reject_until && (int32_t)(now - reject_until) >= 0) {

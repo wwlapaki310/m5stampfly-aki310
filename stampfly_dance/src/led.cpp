@@ -82,7 +82,11 @@ void led_drive(void) {
             onboard_led2(Led_color, 1);
         }
     } else if (Mode == PARKING_MODE) {
-        if (Under_voltage_flag < UNDER_VOLTAGE_COUNT) {
+        if (dance_desk_active()) {
+            // 地上モード: 音ごとに赤/緑、モーターが回る瞬間は白
+            onboard_led1(dance_desk_color(), 1);
+            onboard_led2(dance_desk_color(), 1);
+        } else if (Under_voltage_flag < UNDER_VOLTAGE_COUNT) {
             // イルミネーション
             if (LedBlinkCounter == 0) {  //<10
                 if (Led_color2 & 0x800000)

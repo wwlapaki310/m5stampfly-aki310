@@ -9,8 +9,14 @@
 #define DANCE_NARROW 0  // せまめモード: 低め・小さな動き
 #define DANCE_WIDE   1  // ひろめモード: 高め・大きめの動き
 
-// 駐機中に呼ぶ。FLIPボタンで せまめ/ひろめ を切り替える
+// 駐機中に呼ぶ (motor_stop() の後)。FLIPボタンで地上モードを開始/停止:
+// 3秒カウントダウンの後、曲に合わせてモーターを低回転で短くパルス駆動する (浮かない)
 void dance_parking_update(void);
+
+// 地上モードを開始 (USBの 'd' からも呼べる)
+void dance_desk_start(void);
+uint8_t dance_desk_active(void);
+uint32_t dance_desk_color(void);
 
 // 高度制御モードで飛行中、get_command() の最後に呼ぶ。
 // FLIPボタンで開始/停止し、ダンス中は姿勢・高度の指令に動きを足す

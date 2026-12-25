@@ -101,6 +101,9 @@ void level_parking_update(void) {
         } else if (c == 'm') {
             USBSerial.println("Playing song (motors off). FLIP button to stop");
             dance_preview_start();
+        } else if (c == 'd') {
+            USBSerial.println("Ground dance: motors start in 3 s! FLIP or any key... (FLIP to stop)");
+            dance_desk_start();
         } else if (c == 'z') {
             Level_trim_roll = Level_trim_pitch = 0.0f;
             save_trim();
